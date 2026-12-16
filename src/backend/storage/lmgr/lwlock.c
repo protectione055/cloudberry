@@ -191,7 +191,9 @@ static const char *const BuiltinTrancheNames[] = {
 	/* LWTRANCHE_LAUNCHER_HASH: */
 	"LogicalRepLauncherHash",
 	/* LWTRANCHE_DISTRIBUTEDLOG_BUFFERS */
-	"DistributedLogBuffer"
+	"DistributedLogBuffer",
+	/* LWTRANCHE_SHARED_SNAPSHOT: */
+	"SharedSnapshotLocks"
 };
 
 StaticAssertDecl(lengthof(BuiltinTrancheNames) ==
@@ -696,8 +698,8 @@ RequestNamedLWLockTranche(const char *tranche_name, int num_lwlocks)
 {
 	NamedLWLockTrancheRequest *request;
 
-//	if (!process_shmem_requests_in_progress)
-//		elog(FATAL, "cannot request additional LWLocks outside shmem_request_hook");
+	if (!process_shmem_requests_in_progress)
+		elog(FATAL, "cannot request additional LWLocks outside shmem_request_hook");
 
 	if (NamedLWLockTrancheRequestArray == NULL)
 	{

@@ -149,7 +149,6 @@
 #include "postgres.h"
 
 #include "access/distributedlog.h"
-#include "access/twophase.h"  /*max_prepared_xacts*/
 #include "access/xact.h"
 #include "cdb/cdbtm.h"
 #include "cdb/cdbvars.h"
@@ -195,13 +194,6 @@ typedef struct SharedSnapshotStruct
 	int			maxSlots;		/* allocated size of sharedSnapshotArray */
 	int 		nextSlot;		/* points to the next avail slot. */
 
-	/*
-	 * We now allow direct indexing into this array.
-	 *
-	 * We allocate the XIPS below.
-	 *
-	 * Be very careful when accessing fields inside here.
-	 */
 	SharedSnapshotSlot	   *slots;
 } SharedSnapshotStruct;
 
@@ -209,47 +201,29 @@ static volatile SharedSnapshotStruct *sharedSnapshotArray;
 
 volatile SharedSnapshotSlot *SharedLocalSnapshotSlot = NULL;
 
-static Size slotSize = 0;
-static Size slotCount = 0;
-static Size xipEntryCount = 0;
-
 /* prototypes for internal functions */
 static SharedSnapshotSlot *SharedSnapshotAdd(int32 slotId);
 static SharedSnapshotSlot *SharedSnapshotLookup(int32 slotId);
 
 /*
- * Report shared-memory space needed by CreateSharedSnapshot.
+ * Reserve two slots per backend to allow for delayed cleanup.  The padded
+ * lock array starts on a cache line after the slots.
  */
-Size
-SharedSnapshotShmemSize(void)
+static Size
+SharedSnapshotLocksOffset(void)
 {
 	Size		size;
 
-	/* should be the same as PROCARRAY_MAXPROCS */
-	xipEntryCount = MaxBackends + max_prepared_xacts;
+	size = add_size(sizeof(SharedSnapshotStruct),
+					mul_size(NUM_SHARED_SNAPSHOT_SLOTS, sizeof(SharedSnapshotSlot)));
+	return CACHELINEALIGN(size);
+}
 
-	slotSize = sizeof(SharedSnapshotSlot);
-	slotSize = MAXALIGN(slotSize);
-
-	/*
-	 * We only really need MaxBackends; but for safety we multiply that by two
-	 * (to account for slow de-allocation on cleanup, for instance).
-	 *
-	 * MaxBackends is only somewhat right.  What we really want here is the
-	 * MaxBackends value from the QD.  But this is at least safe since we know
-	 * we dont need *MORE* than MaxBackends.  But in general MaxBackends on a
-	 * QE is going to be bigger than on a QE by a good bit.  or at least it
-	 * should be.
-	 */
-
-	slotCount = NUM_SHARED_SNAPSHOT_SLOTS;
-
-	size = sizeof(SharedSnapshotStruct);
-	size = add_size(size, mul_size(slotSize, slotCount));
-
-	RequestNamedLWLockTranche("SharedSnapshotLocks", slotCount);
-
-	return MAXALIGN(size);
+Size
+SharedSnapshotShmemSize(void)
+{
+	return add_size(SharedSnapshotLocksOffset(),
+					mul_size(NUM_SHARED_SNAPSHOT_SLOTS, sizeof(LWLockPadded)));
 }
 
 /*
@@ -266,8 +240,7 @@ CreateSharedSnapshotArray(void)
 	sharedSnapshotArray = (SharedSnapshotStruct *)
 		ShmemInitStruct("Shared Snapshot", SharedSnapshotShmemSize(), &found);
 
-	Assert(slotCount != 0);
-	Assert(xipEntryCount != 0);
+	Assert(NUM_SHARED_SNAPSHOT_SLOTS != 0);
 
 	if (!found)
 	{
@@ -277,23 +250,18 @@ CreateSharedSnapshotArray(void)
 		LWLockPadded *lock_base;
 
 		sharedSnapshotArray->numSlots = 0;
-
-		/* slotCount is initialized in SharedSnapshotShmemSize(). */
-		sharedSnapshotArray->maxSlots = slotCount;
+		sharedSnapshotArray->maxSlots = NUM_SHARED_SNAPSHOT_SLOTS;
 		sharedSnapshotArray->nextSlot = 0;
 
-		/*
-		 * Set slots to point to the next byte beyond what was allocated for
-		 * SharedSnapshotStruct. xips is the last element in the struct but is
-		 * not included in SharedSnapshotShmemSize allocation.
-		 */
 		sharedSnapshotArray->slots = (SharedSnapshotSlot *)(sharedSnapshotArray + 1);
+		lock_base = (LWLockPadded *) ((char *) sharedSnapshotArray +
+									  SharedSnapshotLocksOffset());
 
-		lock_base = GetNamedLWLockTranche("SharedSnapshotLocks");
-		for (i=0; i < sharedSnapshotArray->maxSlots; i++)
+		for (i = 0; i < sharedSnapshotArray->maxSlots; i++)
 		{
 			SharedSnapshotSlot *tmpSlot = &sharedSnapshotArray->slots[i];
 
+			LWLockInitialize(&lock_base[i].lock, LWTRANCHE_SHARED_SNAPSHOT);
 			tmpSlot->slotid = -1;
 			tmpSlot->slotindex = i;
 			tmpSlot->slotLock = &lock_base[i].lock;
@@ -765,7 +733,8 @@ readSharedLocalSnapshot_forCursor(Snapshot snapshot, DtxContext distributedTrans
 		memcpy(snapshot->xip, dumpsnapshot->xip, snapshot->xcnt * sizeof(TransactionId));
 
 	/* zero out the slack in the xip-array */
-	memset(snapshot->xip + snapshot->xcnt, 0, (xipEntryCount - snapshot->xcnt)*sizeof(TransactionId));
+	memset(snapshot->xip + snapshot->xcnt, 0,
+		   (GetMaxSnapshotXidCount() - snapshot->xcnt) * sizeof(TransactionId));
 
 	/* Preserve the writer's view of in-progress subtransactions. */
 	if (dumpsnapshot->subxcnt < 0 ||

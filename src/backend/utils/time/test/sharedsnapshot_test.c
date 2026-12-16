@@ -15,54 +15,46 @@
 static void
 test_boundaries_of_CreateSharedSnapshotArray(void **state)
 {
-	/*
-	 * MaxBackends is used to calculate NUM_SHARED_SNAPSHOT_SLOTS. Make
-	 * it non-zero so that we actually allocate some local snapshot slots.
-	 */
+	Size		size;
+	char	   *allocation;
+	SharedSnapshotStruct *array;
+	SharedSnapshotSlot *slots;
+	LWLockPadded *locks;
+
 	MaxBackends = 2;
+	size = SharedSnapshotShmemSize();
+	allocation = malloc(size + PG_CACHE_LINE_SIZE);
+	array = (SharedSnapshotStruct *) CACHELINEALIGN(allocation);
+	slots = (SharedSnapshotSlot *) (array + 1);
+	locks = (LWLockPadded *) CACHELINEALIGN(slots + NUM_SHARED_SNAPSHOT_SLOTS);
 
-	SharedSnapshotStruct 	*fakeSharedSnapshotArray = NULL;
-	LWLockPadded 			*fakeLockBase = NULL;
-	bool found = false;
+	assert_true((char *) (locks + NUM_SHARED_SNAPSHOT_SLOTS) == (char *) array + size);
 
-	expect_string(RequestNamedLWLockTranche, tranche_name, "SharedSnapshotLocks");
-	expect_value(RequestNamedLWLockTranche, num_lwlocks, NUM_SHARED_SNAPSHOT_SLOTS);
-	will_be_called(RequestNamedLWLockTranche);
-	Size sharedSnapshotShmemSize = SharedSnapshotShmemSize();
-	fakeSharedSnapshotArray = malloc(sharedSnapshotShmemSize);
-
-	will_return(ShmemInitStruct, fakeSharedSnapshotArray);
-	will_assign_value(ShmemInitStruct, foundPtr, found);
-	expect_any_count(ShmemInitStruct, name, 1);
-	expect_any_count(ShmemInitStruct, size, 1);
-	expect_any_count(ShmemInitStruct, foundPtr, 1);
-
-	expect_string(RequestNamedLWLockTranche, tranche_name, "SharedSnapshotLocks");
-	expect_value(RequestNamedLWLockTranche, num_lwlocks, NUM_SHARED_SNAPSHOT_SLOTS);
-	will_be_called(RequestNamedLWLockTranche);
-	fakeLockBase = malloc(NUM_SHARED_SNAPSHOT_SLOTS * sizeof(LWLockPadded));
-	will_return(GetNamedLWLockTranche, fakeLockBase);
-	expect_any(GetNamedLWLockTranche, tranche_name);
-
-	CreateSharedSnapshotArray();
-
-	for (int i=0; i<sharedSnapshotArray->maxSlots; i++)
+	for (int i = 0; i < NUM_SHARED_SNAPSHOT_SLOTS; i++)
 	{
-		SharedSnapshotSlot *s = &sharedSnapshotArray->slots[i];
-
-		/*
-		 * Assert that each slot in SharedSnapshotStruct has an associated
-		 * dynamically allocated LWLock.
-		 */
-		assert_true(s->slotLock == &fakeLockBase[i].lock);
-		/*
-		 * Assert that every slot xip array falls inside the boundaries of the
-		 * allocated shared snapshot.
-		 */
-		assert_true((uint8_t *)s > (uint8_t *)fakeSharedSnapshotArray);
-		assert_true((uint8_t *)s < (((uint8_t *)fakeSharedSnapshotArray) +
-									sharedSnapshotShmemSize));
+		expect_value(LWLockInitialize, lock, &locks[i].lock);
+		expect_value(LWLockInitialize, tranche_id, LWTRANCHE_SHARED_SNAPSHOT);
+		will_be_called(LWLockInitialize);
 	}
+
+	/* Attaching to the same allocation must leave live locks alone. */
+	for (int found = 0; found <= 1; found++)
+	{
+		expect_string(ShmemInitStruct, name, "Shared Snapshot");
+		expect_value(ShmemInitStruct, size, size);
+		expect_any(ShmemInitStruct, foundPtr);
+		will_return(ShmemInitStruct, array);
+		will_assign_value(ShmemInitStruct, foundPtr, (bool) found);
+
+		CreateSharedSnapshotArray();
+
+		assert_true(array->maxSlots == NUM_SHARED_SNAPSHOT_SLOTS);
+		assert_true(array->slots == slots);
+		for (int i = 0; i < array->maxSlots; i++)
+			assert_true(array->slots[i].slotLock == &locks[i].lock);
+	}
+
+	free(allocation);
 }
 
 int
